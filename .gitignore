@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+downloads/
+.env
+*.mp3
+*.m4a
+*.webm
+.DS_Store
+Thumbs.db
