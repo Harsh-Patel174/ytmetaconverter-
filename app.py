@@ -1,3 +1,4 @@
+import base64
 import io
 import os
 import re
@@ -17,11 +18,112 @@ from flask import Flask, jsonify, render_template, request, send_file, Response
 from mutagen.id3 import APIC, COMM, ID3, TALB, TDRC, TIT2, TPE1, WOAS, error as ID3Error
 from PIL import Image
 
+try:
+    import deno as _deno_pkg
+except ImportError:
+    _deno_pkg = None
+
+try:
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+except ImportError:
+    ImpersonateTarget = None
+
 BASE_DIR = Path(__file__).resolve().parent
 DOWNLOADS_DIR = BASE_DIR / "downloads"
 DOWNLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
 FFMPEG_EXE = shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+COOKIE_FILE_PATH: Path | None = None
+
+
+def _init_cookie_file() -> Path | None:
+    """Materialize YOUTUBE_COOKIES env var (raw Netscape or base64) to a temp file if provided."""
+    raw = (os.environ.get("YOUTUBE_COOKIES") or "").strip()
+    if not raw:
+        return None
+    text = raw
+    if "Netscape HTTP Cookie File" not in raw and "\t" not in raw:
+        try:
+            text = base64.b64decode(raw).decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+    cookie_path = Path(tempfile.gettempdir()) / "ytmetaconverter_cookies.txt"
+    cookie_path.write_text(text, encoding="utf-8")
+    return cookie_path
+
+
+COOKIE_FILE_PATH = _init_cookie_file()
+
+
+def get_ytdlp_base_opts() -> dict:
+    """Build yt-dlp options with bundled Deno JS runtime, Chrome TLS impersonation, and optional cookies."""
+    opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+    }
+    js_runtimes: dict = {}
+    deno_bin = None
+    if _deno_pkg is not None:
+        try:
+            deno_bin = _deno_pkg.find_deno_bin()
+        except Exception:
+            deno_bin = None
+    deno_bin = deno_bin or shutil.which("deno")
+    if deno_bin:
+        js_runtimes["deno"] = {"path": deno_bin}
+    node_bin = shutil.which("node")
+    if node_bin:
+        js_runtimes["node"] = {"path": node_bin}
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
+
+    if ImpersonateTarget is not None:
+        opts["impersonate"] = ImpersonateTarget("chrome")
+
+    if COOKIE_FILE_PATH and COOKIE_FILE_PATH.exists():
+        opts["cookiefile"] = str(COOKIE_FILE_PATH)
+
+    return opts
+
+
+def extract_youtube_info(url: str, extra_opts: dict | None = None, download: bool = False) -> tuple[dict, str | None]:
+    """Extract YouTube metadata/audio, falling back across player clients if YouTube blocks the default client."""
+    base = get_ytdlp_base_opts()
+    if extra_opts:
+        base.update(extra_opts)
+
+    client_profiles = [
+        None,  # Default yt-dlp client selection (uses Deno EJS + Chrome impersonate)
+        ["mweb", "tv"],
+        ["android_vr", "tv_simply", "ios"],
+        ["web_safari", "web"],
+    ]
+
+    last_err: Exception | None = None
+    for clients in client_profiles:
+        attempt_opts = dict(base)
+        if clients is not None:
+            attempt_opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with yt_dlp.YoutubeDL(attempt_opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+                prepared = ydl.prepare_filename(info) if download and info else None
+                return info, prepared
+        except yt_dlp.utils.DownloadError as exc:
+            last_err = exc
+            msg = str(exc)
+            if (
+                "Failed to extract any player response" in msg
+                or "No player URL available" in msg
+                or "HTTP Error 403" in msg
+            ):
+                continue
+            raise
+
+    if last_err:
+        raise last_err
+    raise RuntimeError("Could not extract video information.")
 
 app = Flask(__name__)
 
@@ -302,19 +404,15 @@ def run_conversion_job(job_id: str, payload: dict) -> None:
                     progress=72,
                 )
 
-        ydl_opts = {
+        extra_opts = {
             "format": "bestaudio/best",
             "outtmpl": str(work_dir / "source.%(ext)s"),
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
             "progress_hooks": [progress_hook],
             "ffmpeg_location": FFMPEG_EXE,
         }
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            source_path = Path(ydl.prepare_filename(info))
+        info, prepared_name = extract_youtube_info(url, extra_opts=extra_opts, download=True)
+        source_path = Path(prepared_name) if prepared_name else work_dir / "source"
 
         if not source_path.exists():
             # Fallback glob in case yt-dlp remuxed extension
@@ -432,14 +530,7 @@ def video_info():
         return jsonify({"error": "Please enter a valid YouTube or YouTube Music URL."}), 400
 
     try:
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "skip_download": True,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+        info, _ = extract_youtube_info(url, extra_opts={"skip_download": True}, download=False)
 
         if not info:
             return jsonify({"error": "Could not retrieve video metadata."}), 404
@@ -466,6 +557,19 @@ def video_info():
             ],
         })
     except yt_dlp.utils.DownloadError as exc:
+        err_text = str(exc)
+        if (
+            "Failed to extract any player response" in err_text
+            or "No player URL available" in err_text
+            or "Sign in to confirm" in err_text
+        ):
+            return jsonify({
+                "error": (
+                    "YouTube blocked player extraction from this server IP. "
+                    "If hosted on Render/cloud, add a YOUTUBE_COOKIES environment variable "
+                    "(exported cookies.txt) in Render settings, or run locally."
+                )
+            }), 400
         return jsonify({"error": f"Unable to fetch video: {exc}"}), 400
     except Exception as exc:
         return jsonify({"error": f"Unexpected error: {exc}"}), 500
