@@ -571,4 +571,6 @@ def download_file(job_id: str):
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5050, debug=False, threaded=True)
+    port = int(os.environ.get("PORT", 5050))
+    host = os.environ.get("HOST", "0.0.0.0" if "PORT" in os.environ else "127.0.0.1")
+    app.run(host=host, port=port, debug=False, threaded=True)
