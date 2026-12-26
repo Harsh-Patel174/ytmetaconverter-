@@ -105,6 +105,17 @@ function setPipelineStep(status) {
   });
 }
 
+async function parseJsonSafe(res, fallbackMsg) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(
+      `Server returned HTTP ${res.status} (non-JSON response). Render may have timed out, restarted, or still be waking up — please retry or check Render logs.`
+    );
+  }
+}
+
 fetchForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   hideError();
@@ -132,7 +143,7 @@ fetchForm.addEventListener("submit", async (e) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
     });
-    const data = await res.json();
+    const data = await parseJsonSafe(res, "Failed to analyze video.");
     if (!res.ok) {
       throw new Error(data.error || "Failed to analyze video.");
     }
@@ -238,7 +249,7 @@ convertBtn.addEventListener("click", async () => {
         square_cover: squareCoverCheckbox.checked,
       }),
     });
-    const startData = await res.json();
+    const startData = await parseJsonSafe(res, "Could not start conversion.");
     if (!res.ok) {
       throw new Error(startData.error || "Could not start conversion.");
     }
@@ -247,7 +258,7 @@ convertBtn.addEventListener("click", async () => {
     pollTimer = setInterval(async () => {
       try {
         const statusRes = await fetch(`/api/status/${jobId}`);
-        const statusData = await statusRes.json();
+        const statusData = await parseJsonSafe(statusRes, "Failed to read conversion status.");
         if (!statusRes.ok) {
           throw new Error(statusData.error || "Failed to read conversion status.");
         }

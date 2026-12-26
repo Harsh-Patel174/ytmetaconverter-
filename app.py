@@ -61,6 +61,8 @@ def get_ytdlp_base_opts() -> dict:
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "socket_timeout": 15,
+        "retries": 1,
     }
     js_runtimes: dict = {}
     deno_bin = None
@@ -95,9 +97,7 @@ def extract_youtube_info(url: str, extra_opts: dict | None = None, download: boo
 
     client_profiles = [
         None,  # Default yt-dlp client selection (uses Deno EJS + Chrome impersonate)
-        ["mweb", "tv"],
-        ["android_vr", "tv_simply", "ios"],
-        ["web_safari", "web"],
+        ["android_vr", "mweb"],
     ]
 
     last_err: Exception | None = None
@@ -504,6 +504,14 @@ def run_conversion_job(job_id: str, payload: dict) -> None:
             error=str(exc),
             progress=0,
         )
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(exc: Exception):
+    """Ensure API routes always return JSON instead of Flask's HTML error page."""
+    if request.path.startswith("/api/"):
+        return jsonify({"error": f"Server error: {exc}"}), 500
+    raise exc
 
 
 @app.route("/")
